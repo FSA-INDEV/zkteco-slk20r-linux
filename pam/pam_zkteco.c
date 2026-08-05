@@ -10,11 +10,6 @@
 #include <security/pam_modules.h>
 #include <security/pam_ext.h>
 
-#define SDK_DIR "/home/coorti/.local/lib/zkteco-sdk"
-#define LIBUSB_PATH SDK_DIR "/libusb-0.1.so.4"
-#define LIBSILK_PATH SDK_DIR "/libsilkidcap.so"
-#define LIBZKFP_PATH SDK_DIR "/libzkfp.so"
-
 typedef int (*pfn_ZKFPM_Init)(void);
 typedef int (*pfn_ZKFPM_Terminate)(void);
 typedef int (*pfn_ZKFPM_GetDeviceCount)(void);
@@ -84,6 +79,7 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, cons
     }
 
     if (!f) {
+        syslog(LOG_ERR, "ERR: template file not found for user %s", target_user);
         closelog();
         return PAM_AUTHINFO_UNAVAIL;
     }
@@ -113,17 +109,17 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, cons
     }
     fclose(f);
 
-    // Pre-load SDK libraries into memory
-    void *hUsb = dlopen(LIBUSB_PATH, RTLD_NOW | RTLD_GLOBAL);
-    if (!hUsb) hUsb = dlopen("libusb-0.1.so.4", RTLD_NOW | RTLD_GLOBAL);
-
-    void *hSilk = dlopen(LIBSILK_PATH, RTLD_NOW | RTLD_GLOBAL);
-    if (!hSilk) hSilk = dlopen("libsilkidcap.so", RTLD_NOW | RTLD_GLOBAL);
-
-    void *hLib = dlopen(LIBZKFP_PATH, RTLD_NOW | RTLD_GLOBAL);
-    if (!hLib) hLib = dlopen("libzkfp.so", RTLD_NOW | RTLD_GLOBAL);
+    // Open ZKTeco SDK shared libraries via system ld.so
+    void *hCrypto = dlopen("libcrypto.so.0.9.8", RTLD_NOW | RTLD_GLOBAL);
+    void *hUsb    = dlopen("libusb-0.1.so.4",    RTLD_NOW | RTLD_GLOBAL);
+    void *hSilk   = dlopen("libsilkidcap.so",   RTLD_NOW | RTLD_GLOBAL);
+    void *hLib    = dlopen("libzkfp.so",        RTLD_NOW | RTLD_GLOBAL);
 
     if (!hLib) {
+        syslog(LOG_ERR, "ERR: dlopen libzkfp.so failed: %s", dlerror());
+        if (hSilk)   dlclose(hSilk);
+        if (hUsb)    dlclose(hUsb);
+        if (hCrypto) dlclose(hCrypto);
         free(enrolled_tmpl);
         closelog();
         return PAM_AUTHINFO_UNAVAIL;
@@ -140,18 +136,25 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, cons
     pfn_ZKFPM_DBMatch f_DBMatch = (pfn_ZKFPM_DBMatch)dlsym(hLib, "ZKFPM_DBMatch");
 
     if (!f_Init || !f_GetCount || !f_Open || !f_Acquire || !f_DBMatch) {
+        syslog(LOG_ERR, "ERR: dlsym failed");
         free(enrolled_tmpl);
         closelog();
         return PAM_AUTHINFO_UNAVAIL;
     }
 
-    if (f_Init() != 0 || f_GetCount() <= 0) {
+    int init_res = f_Init();
+    int count = f_GetCount();
+    syslog(LOG_ERR, "SDK Init res=%d, device count=%d", init_res, count);
+
+    if (init_res != 0 || count <= 0) {
+        syslog(LOG_ERR, "ERR: Init failed or device count 0");
         free(enrolled_tmpl);
         closelog();
         return PAM_AUTHINFO_UNAVAIL;
     }
 
     void *hDev = f_Open(0);
+    syslog(LOG_ERR, "OpenDevice handle=%p", hDev);
     if (!hDev) {
         free(enrolled_tmpl);
         closelog();
@@ -180,9 +183,6 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, cons
 
     unsigned char live_tmpl[2048];
     
-    // Determine timeout based on caller service:
-    // Sudo -> 6 seconds
-    // Screenlock (hyprlock, swaylock, etc.) -> 3600 seconds (1 hour continuous scanning)
     int timeout_sec = 6;
     if (service && (strstr(service, "lock") || strstr(service, "login") || strcmp(service, "hyprlock") == 0)) {
         timeout_sec = 3600;

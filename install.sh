@@ -3,6 +3,7 @@ set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SDK_DEST="$HOME/.local/lib/zkteco-sdk"
+SYSTEM_SDK_DEST="/usr/local/lib/zkteco"
 BIN_DEST="$HOME/.local/bin"
 SYSTEMD_DEST="$HOME/.config/systemd/user"
 
@@ -10,16 +11,21 @@ echo "========================================================================="
 echo " ZKTeco SLK20R Biometric Driver & PAM Unlock Suite - Installer"
 echo "========================================================================="
 
-# Clean up any legacy global ld.so.conf entries if present
-if [ -f /etc/ld.so.conf.d/zkteco.conf ]; then
-    sudo rm -f /etc/ld.so.conf.d/zkteco.conf
-    sudo ldconfig
-fi
-
-# 1. Install SDK Shared Libraries
-echo "[1/6] Installing 64-bit ZKTeco C SDK libraries to $SDK_DEST..."
+# 1. Install SDK Shared Libraries (User & System)
+echo "[1/6] Installing 64-bit ZKTeco C SDK libraries..."
 mkdir -p "$SDK_DEST"
+sudo mkdir -p "$SYSTEM_SDK_DEST"
+
 cp -r "$SCRIPT_DIR/sdk/lib-x64/"*.so* "$SDK_DEST/"
+
+# Copy SDK libraries to /usr/local/lib/zkteco (excluding libsqlite3 to prevent system app conflicts)
+sudo cp "$SCRIPT_DIR/sdk/lib-x64/libzkfp.so" "$SYSTEM_SDK_DEST/"
+sudo cp "$SCRIPT_DIR/sdk/lib-x64/libsilkidcap.so" "$SYSTEM_SDK_DEST/"
+sudo cp "$SCRIPT_DIR/sdk/lib-x64/libusb-0.1.so.4" "$SYSTEM_SDK_DEST/"
+sudo cp "$SCRIPT_DIR/sdk/lib-x64/libcrypto.so.0.9.8" "$SYSTEM_SDK_DEST/"
+sudo cp "$SCRIPT_DIR/sdk/lib-x64/libidkit.so.2" "$SYSTEM_SDK_DEST/"
+sudo cp "$SCRIPT_DIR/sdk/lib-x64/libiomp5.so" "$SYSTEM_SDK_DEST/"
+sudo cp "$SCRIPT_DIR/sdk/lib-x64/libzkfinger10.so" "$SYSTEM_SDK_DEST/"
 
 # Generate SSL certificate for HTTPS browser connection if not present
 if [ ! -f "$SDK_DEST/ssl_cert.pem" ]; then
@@ -32,14 +38,17 @@ if [ ! -f "$SDK_DEST/ssl_cert.pem" ]; then
       -days 3650 >/dev/null 2>&1 || true
 fi
 
-# 2. Configure USB Udev Rules
-echo "[2/6] Configuring USB device permissions..."
+# 2. Configure USB Udev Rules & ldconfig
+echo "[2/6] Configuring USB device permissions and dynamic linker cache..."
 sudo cp "$SCRIPT_DIR/config/99-zkteco.rules" /etc/udev/rules.d/99-zkteco.rules
 sudo udevadm control --reload-rules && sudo udevadm trigger
 
-# 3. Compile & Install PAM Module with Isolated RPATH
+echo "$SYSTEM_SDK_DEST" | sudo tee /etc/ld.so.conf.d/zkteco.conf >/dev/null
+sudo ldconfig
+
+# 3. Compile & Install PAM Module
 echo "[3/6] Compiling and deploying Linux PAM module (pam_zkteco.so)..."
-gcc -shared -fPIC "$SCRIPT_DIR/pam/pam_zkteco.c" -o "$HOME/.local/lib/pam_zkteco.so" -Wl,-rpath,"$SDK_DEST" -lpam -ldl
+gcc -shared -fPIC "$SCRIPT_DIR/pam/pam_zkteco.c" -o "$HOME/.local/lib/pam_zkteco.so" -lpam -ldl
 sudo cp "$HOME/.local/lib/pam_zkteco.so" /usr/lib/security/pam_zkteco.so
 
 # 4. Install Executables & Service
@@ -71,3 +80,8 @@ echo ""
 echo "========================================================================="
 echo " SUCCESS! ZKTeco SLK20R Biometric Suite Installed Successfully!"
 echo "========================================================================="
+echo ""
+echo "Commands available:"
+echo "  zk-enroll-user   - Enroll your fingerprint (3 touches)"
+echo "  zk-verify-user   - Test live fingerprint matching"
+echo ""
