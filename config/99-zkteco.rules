@@ -1,0 +1,2 @@
+# ZKTeco USB Biometric Devices (SLK20R, ZK9500, etc.)
+SUBSYSTEM=="usb", ATTR{idVendor}=="1b55", MODE="0666"

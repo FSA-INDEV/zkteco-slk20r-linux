@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+import os
+import sys
+
+SDK_DIR = "/home/coorti/.local/lib/zkteco-sdk"
+if SDK_DIR not in os.environ.get("LD_LIBRARY_PATH", ""):
+    os.environ["LD_LIBRARY_PATH"] = SDK_DIR + ":" + os.environ.get("LD_LIBRARY_PATH", "")
+    os.execv(sys.executable, [sys.executable] + sys.argv)
+
+import time
+import ctypes
+
+# Load C shared libraries
+try:
+    ctypes.CDLL(os.path.join(SDK_DIR, "libusb-0.1.so.4"), mode=ctypes.RTLD_GLOBAL)
+    ctypes.CDLL(os.path.join(SDK_DIR, "libsilkidcap.so"), mode=ctypes.RTLD_GLOBAL)
+    libzkfp = ctypes.CDLL(os.path.join(SDK_DIR, "libzkfp.so"), mode=ctypes.RTLD_GLOBAL)
+except Exception as e:
+    sys.stderr.write(f"ERROR: Failed to load SDK libraries: {e}\n")
+    sys.exit(1)
+
+# Function Prototypes
+libzkfp.ZKFPM_Init.restype = ctypes.c_int
+libzkfp.ZKFPM_Terminate.restype = ctypes.c_int
+libzkfp.ZKFPM_GetDeviceCount.restype = ctypes.c_int
+
+libzkfp.ZKFPM_OpenDevice.restype = ctypes.c_void_p
+libzkfp.ZKFPM_OpenDevice.argtypes = [ctypes.c_int]
+
+libzkfp.ZKFPM_CloseDevice.restype = ctypes.c_int
+libzkfp.ZKFPM_CloseDevice.argtypes = [ctypes.c_void_p]
+
+libzkfp.ZKFPM_GetParameters.restype = ctypes.c_int
+libzkfp.ZKFPM_GetParameters.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
+
+libzkfp.ZKFPM_AcquireFingerprint.restype = ctypes.c_int
+libzkfp.ZKFPM_AcquireFingerprint.argtypes = [
+    ctypes.c_void_p,
+    ctypes.POINTER(ctypes.c_ubyte),
+    ctypes.c_uint,
+    ctypes.POINTER(ctypes.c_ubyte),
+    ctypes.POINTER(ctypes.c_uint)
+]
+
+libzkfp.ZKFPM_DBInit.restype = ctypes.c_void_p
+libzkfp.ZKFPM_DBFree.restype = ctypes.c_int
+libzkfp.ZKFPM_DBFree.argtypes = [ctypes.c_void_p]
+
+libzkfp.ZKFPM_DBMerge.restype = ctypes.c_int
+libzkfp.ZKFPM_DBMerge.argtypes = [
+    ctypes.c_void_p,
+    ctypes.POINTER(ctypes.c_ubyte),
+    ctypes.POINTER(ctypes.c_ubyte),
+    ctypes.POINTER(ctypes.c_ubyte),
+    ctypes.POINTER(ctypes.c_ubyte),
+    ctypes.POINTER(ctypes.c_uint)
+]
+
+
+def capture_single_touch(hDev, img_buf_size):
+    img_buf = (ctypes.c_ubyte * img_buf_size)()
+    tmpl_buf = (ctypes.c_ubyte * 2048)()
+    tmpl_len = ctypes.c_uint(2048)
+    
+    while True:
+        ret = libzkfp.ZKFPM_AcquireFingerprint(
+            ctypes.c_void_p(hDev),
+            img_buf,
+            ctypes.c_uint(img_buf_size),
+            tmpl_buf,
+            ctypes.byref(tmpl_len)
+        )
+        if ret == 0 and tmpl_len.value > 0:
+            return bytes(tmpl_buf[:tmpl_len.value])
+        time.sleep(0.05)
+
+
+def main():
+    print("=========================================================")
+    print(" ZKTeco SLK20R Biometric Fingerprint Enrollment Tool")
+    print("=========================================================")
+
+    ret = libzkfp.ZKFPM_Init()
+    if ret != 0:
+        print(f"Error initializing ZKTeco SDK (ret: {ret})")
+        sys.exit(1)
+
+    count = libzkfp.ZKFPM_GetDeviceCount()
+    if count <= 0:
+        print("No ZKTeco fingerprint scanner detected! Please plug in SLK20R.")
+        libzkfp.ZKFPM_Terminate()
+        sys.exit(1)
+
+    hDev = libzkfp.ZKFPM_OpenDevice(0)
+    if not hDev:
+        print("Failed to open SLK20R scanner.")
+        libzkfp.ZKFPM_Terminate()
+        sys.exit(1)
+
+    w = ctypes.c_int(0)
+    h = ctypes.c_int(0)
+    cb = ctypes.c_uint(4)
+    libzkfp.ZKFPM_GetParameters(ctypes.c_void_p(hDev), 1, ctypes.byref(w), ctypes.byref(cb))
+    libzkfp.ZKFPM_GetParameters(ctypes.c_void_p(hDev), 2, ctypes.byref(h), ctypes.byref(cb))
+    img_buf_size = (w.value or 300) * (h.value or 400)
+
+    hDBCache = libzkfp.ZKFPM_DBInit()
+    print(f"Device ready ({w.value}x{h.value}). We will capture 3 touches.")
+
+    templates = []
+    for i in range(1, 4):
+        print(f"\n[Touch {i}/3] Please place your finger on the SLK20R scanner...")
+        t_data = capture_single_touch(hDev, img_buf_size)
+        templates.append(t_data)
+        print(f"  -> Touch #{i} captured successfully ({len(t_data)} bytes)!")
+        if i < 3:
+            print("Please LIFT your finger...")
+            time.sleep(1.2)
+
+    # Perform Merge
+    t1_buf = (ctypes.c_ubyte * len(templates[0]))(*templates[0])
+    t2_buf = (ctypes.c_ubyte * len(templates[1]))(*templates[1])
+    t3_buf = (ctypes.c_ubyte * len(templates[2]))(*templates[2])
+    
+    merged_buf = (ctypes.c_ubyte * 2048)()
+    merged_len = ctypes.c_uint(2048)
+
+    m_ret = libzkfp.ZKFPM_DBMerge(
+        ctypes.c_void_p(hDBCache),
+        t1_buf,
+        t2_buf,
+        t3_buf,
+        merged_buf,
+        ctypes.byref(merged_len)
+    )
+
+    if m_ret == 0 and merged_len.value > 0:
+        final_tmpl = bytes(merged_buf[:merged_len.value])
+        print(f"\nSuccessfully merged 3 templates into enrollment vector ({len(final_tmpl)} bytes)!")
+    else:
+        print(f"\nNotice: DBMerge returned {m_ret}, using primary template vector ({len(templates[0])} bytes).")
+        final_tmpl = templates[0]
+
+    # Save to user config directory
+    cfg_dir = os.path.expanduser("~/.config/zkteco")
+    os.makedirs(cfg_dir, exist_ok=True)
+    tmpl_path = os.path.join(cfg_dir, "fingerprint.tmpl")
+    
+    with open(tmpl_path, "wb") as f:
+        f.write(final_tmpl)
+
+    print(f"\n[SUCCESS] Enrolled fingerprint template saved to:")
+    print(f"          {tmpl_path}")
+
+    # Also save to system directory if root or directory accessible
+    sys_dir = "/etc/zkteco/templates"
+    username = os.environ.get("USER", "coorti")
+    try:
+        os.makedirs(sys_dir, exist_ok=True)
+        sys_tmpl_path = os.path.join(sys_dir, f"{username}.tmpl")
+        with open(sys_tmpl_path, "wb") as f:
+            f.write(final_tmpl)
+        print(f"[SUCCESS] System PAM template saved to: {sys_tmpl_path}")
+    except Exception:
+        pass
+
+    libzkfp.ZKFPM_DBFree(ctypes.c_void_p(hDBCache))
+    libzkfp.ZKFPM_CloseDevice(ctypes.c_void_p(hDev))
+    libzkfp.ZKFPM_Terminate()
+
+
+if __name__ == "__main__":
+    main()

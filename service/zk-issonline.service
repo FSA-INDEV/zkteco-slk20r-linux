@@ -1,0 +1,12 @@
+[Unit]
+Description=ZKTeco ISSOnline Biometric Driver Service (Native Linux)
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/home/coorti/.local/bin/zk-issonline-native
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target

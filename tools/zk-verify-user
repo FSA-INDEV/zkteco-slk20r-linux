@@ -1,0 +1,141 @@
+#!/usr/bin/env python3
+import os
+import sys
+
+SDK_DIR = "/home/coorti/.local/lib/zkteco-sdk"
+if SDK_DIR not in os.environ.get("LD_LIBRARY_PATH", ""):
+    os.environ["LD_LIBRARY_PATH"] = SDK_DIR + ":" + os.environ.get("LD_LIBRARY_PATH", "")
+    os.execv(sys.executable, [sys.executable] + sys.argv)
+
+import time
+import ctypes
+
+# Load C shared libraries
+try:
+    ctypes.CDLL(os.path.join(SDK_DIR, "libusb-0.1.so.4"), mode=ctypes.RTLD_GLOBAL)
+    ctypes.CDLL(os.path.join(SDK_DIR, "libsilkidcap.so"), mode=ctypes.RTLD_GLOBAL)
+    libzkfp = ctypes.CDLL(os.path.join(SDK_DIR, "libzkfp.so"), mode=ctypes.RTLD_GLOBAL)
+except Exception as e:
+    sys.stderr.write(f"ERROR: Failed to load SDK libraries: {e}\n")
+    sys.exit(1)
+
+# Function Prototypes
+libzkfp.ZKFPM_Init.restype = ctypes.c_int
+libzkfp.ZKFPM_Terminate.restype = ctypes.c_int
+libzkfp.ZKFPM_GetDeviceCount.restype = ctypes.c_int
+
+libzkfp.ZKFPM_OpenDevice.restype = ctypes.c_void_p
+libzkfp.ZKFPM_OpenDevice.argtypes = [ctypes.c_int]
+
+libzkfp.ZKFPM_CloseDevice.restype = ctypes.c_int
+libzkfp.ZKFPM_CloseDevice.argtypes = [ctypes.c_void_p]
+
+libzkfp.ZKFPM_GetParameters.restype = ctypes.c_int
+libzkfp.ZKFPM_GetParameters.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
+
+libzkfp.ZKFPM_AcquireFingerprint.restype = ctypes.c_int
+libzkfp.ZKFPM_AcquireFingerprint.argtypes = [
+    ctypes.c_void_p,
+    ctypes.POINTER(ctypes.c_ubyte),
+    ctypes.c_uint,
+    ctypes.POINTER(ctypes.c_ubyte),
+    ctypes.POINTER(ctypes.c_uint)
+]
+
+libzkfp.ZKFPM_DBInit.restype = ctypes.c_void_p
+libzkfp.ZKFPM_DBFree.restype = ctypes.c_int
+libzkfp.ZKFPM_DBFree.argtypes = [ctypes.c_void_p]
+
+libzkfp.ZKFPM_DBMatch.restype = ctypes.c_int
+libzkfp.ZKFPM_DBMatch.argtypes = [
+    ctypes.c_void_p,
+    ctypes.POINTER(ctypes.c_ubyte),
+    ctypes.c_uint,
+    ctypes.POINTER(ctypes.c_ubyte),
+    ctypes.c_uint
+]
+
+
+def main():
+    tmpl_path = os.path.expanduser("~/.config/zkteco/fingerprint.tmpl")
+    if not os.path.exists(tmpl_path):
+        tmpl_path = "/etc/zkteco/templates/coorti.tmpl"
+
+    if not os.path.exists(tmpl_path):
+        print("No enrolled template found. Please run 'zk-enroll-user' first!")
+        sys.exit(1)
+
+    with open(tmpl_path, "rb") as f:
+        enrolled_tmpl = f.read()
+
+    print(f"Loaded enrolled template ({len(enrolled_tmpl)} bytes) from {tmpl_path}")
+
+    libzkfp.ZKFPM_Init()
+    count = libzkfp.ZKFPM_GetDeviceCount()
+    if count <= 0:
+        print("No ZKTeco scanner detected.")
+        sys.exit(1)
+
+    hDev = libzkfp.ZKFPM_OpenDevice(0)
+    hDBCache = libzkfp.ZKFPM_DBInit()
+
+    w = ctypes.c_int(0)
+    h = ctypes.c_int(0)
+    cb = ctypes.c_uint(4)
+    libzkfp.ZKFPM_GetParameters(ctypes.c_void_p(hDev), 1, ctypes.byref(w), ctypes.byref(cb))
+    libzkfp.ZKFPM_GetParameters(ctypes.c_void_p(hDev), 2, ctypes.byref(h), ctypes.byref(cb))
+    img_buf_size = (w.value or 300) * (h.value or 400)
+
+    print("\n[SLK20R] Place enrolled finger on scanner to verify...")
+
+    img_buf = (ctypes.c_ubyte * img_buf_size)()
+    tmpl_buf = (ctypes.c_ubyte * 2048)()
+    tmpl_len = ctypes.c_uint(2048)
+
+    start_time = time.time()
+    matched = False
+
+    while time.time() - start_time < 10.0:
+        ret = libzkfp.ZKFPM_AcquireFingerprint(
+            ctypes.c_void_p(hDev),
+            img_buf,
+            ctypes.c_uint(img_buf_size),
+            tmpl_buf,
+            ctypes.byref(tmpl_len)
+        )
+        if ret == 0 and tmpl_len.value > 0:
+            live_tmpl = bytes(tmpl_buf[:tmpl_len.value])
+            
+            enrolled_c = (ctypes.c_ubyte * len(enrolled_tmpl))(*enrolled_tmpl)
+            live_c = (ctypes.c_ubyte * len(live_tmpl))(*live_tmpl)
+            
+            score = libzkfp.ZKFPM_DBMatch(
+                ctypes.c_void_p(hDBCache),
+                enrolled_c,
+                ctypes.c_uint(len(enrolled_tmpl)),
+                live_c,
+                ctypes.c_uint(len(live_tmpl))
+            )
+            
+            print(f"\nFingerprint match score: {score}")
+            if score >= 60:
+                print("=========================================================")
+                print(" [SUCCESS] FINGERPRINT MATCHED! PC UNLOCKED!")
+                print("=========================================================")
+                matched = True
+                break
+            else:
+                print(" [FAILED] Fingerprint did not match enrolled template.")
+                break
+        time.sleep(0.05)
+
+    if not matched:
+        print("\nVerification timeout or mismatch.")
+
+    libzkfp.ZKFPM_DBFree(ctypes.c_void_p(hDBCache))
+    libzkfp.ZKFPM_CloseDevice(ctypes.c_void_p(hDev))
+    libzkfp.ZKFPM_Terminate()
+
+
+if __name__ == "__main__":
+    main()

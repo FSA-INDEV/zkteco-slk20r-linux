@@ -1,0 +1,3 @@
+# PAM configuration file for hyprlock
+auth        sufficient  pam_zkteco.so
+auth        include     login

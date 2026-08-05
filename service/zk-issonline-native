@@ -1,0 +1,331 @@
+#!/usr/bin/env python3
+import os
+import sys
+
+SDK_DIR = "/home/coorti/.local/lib/zkteco-sdk"
+if SDK_DIR not in os.environ.get("LD_LIBRARY_PATH", ""):
+    os.environ["LD_LIBRARY_PATH"] = SDK_DIR + ":" + os.environ.get("LD_LIBRARY_PATH", "")
+    os.execv(sys.executable, [sys.executable] + sys.argv)
+
+import time
+import json
+import ctypes
+import struct
+import base64
+import ssl
+import threading
+from http.server import HTTPServer, BaseHTTPRequestHandler
+from socketserver import ThreadingMixIn
+from urllib.parse import urlparse, parse_qs
+
+SSL_CERT_PATH = os.path.join(SDK_DIR, "ssl_cert.pem")
+
+# Load C shared libraries
+try:
+    ctypes.CDLL(os.path.join(SDK_DIR, "libusb-0.1.so.4"), mode=ctypes.RTLD_GLOBAL)
+    ctypes.CDLL(os.path.join(SDK_DIR, "libsilkidcap.so"), mode=ctypes.RTLD_GLOBAL)
+    libzkfp = ctypes.CDLL(os.path.join(SDK_DIR, "libzkfp.so"), mode=ctypes.RTLD_GLOBAL)
+except Exception as e:
+    sys.stderr.write(f"[ZKSensor] ERROR: Failed to load SDK libraries: {e}\n")
+    sys.exit(1)
+
+# C Function Prototypes
+libzkfp.ZKFPM_Init.restype = ctypes.c_int
+libzkfp.ZKFPM_Terminate.restype = ctypes.c_int
+libzkfp.ZKFPM_GetDeviceCount.restype = ctypes.c_int
+
+libzkfp.ZKFPM_OpenDevice.restype = ctypes.c_void_p
+libzkfp.ZKFPM_OpenDevice.argtypes = [ctypes.c_int]
+
+libzkfp.ZKFPM_CloseDevice.restype = ctypes.c_int
+libzkfp.ZKFPM_CloseDevice.argtypes = [ctypes.c_void_p]
+
+libzkfp.ZKFPM_GetParameters.restype = ctypes.c_int
+libzkfp.ZKFPM_GetParameters.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
+
+libzkfp.ZKFPM_AcquireFingerprint.restype = ctypes.c_int
+libzkfp.ZKFPM_AcquireFingerprint.argtypes = [
+    ctypes.c_void_p,
+    ctypes.POINTER(ctypes.c_ubyte),
+    ctypes.c_uint,
+    ctypes.POINTER(ctypes.c_ubyte),
+    ctypes.POINTER(ctypes.c_uint)
+]
+
+
+class ZKSensorManager:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.hDev = None
+        self.width = 300
+        self.height = 400
+        self.img_buf_size = 120000
+        self.capturing = False
+        self.capture_thread = None
+        
+        self.enroll_index = 0
+        self.latest_image_b64 = ""
+        self.latest_template_b64 = ""
+        self.latest_quality = 85
+        self.latest_template_len = 0
+        self.has_new_data = False
+        
+        ret = libzkfp.ZKFPM_Init()
+        sys.stdout.write(f"[ZKSensor] ZKFPM_Init returned: {ret}\n")
+        sys.stdout.flush()
+
+    def open_dev_if_needed(self):
+        if not self.hDev:
+            count = libzkfp.ZKFPM_GetDeviceCount()
+            if count > 0:
+                self.hDev = libzkfp.ZKFPM_OpenDevice(0)
+                if self.hDev:
+                    w = ctypes.c_int(0)
+                    h = ctypes.c_int(0)
+                    cb = ctypes.c_uint(4)
+                    libzkfp.ZKFPM_GetParameters(ctypes.c_void_p(self.hDev), 1, ctypes.byref(w), ctypes.byref(cb))
+                    libzkfp.ZKFPM_GetParameters(ctypes.c_void_p(self.hDev), 2, ctypes.byref(h), ctypes.byref(cb))
+                    if w.value > 0 and h.value > 0:
+                        self.width = w.value
+                        self.height = h.value
+                        self.img_buf_size = self.width * self.height
+                    sys.stdout.write(f"[ZKSensor] Opened device handle: {hex(self.hDev)}\n")
+                    sys.stdout.flush()
+        return self.hDev
+
+    def close_dev_if_needed(self):
+        if self.hDev:
+            libzkfp.ZKFPM_CloseDevice(ctypes.c_void_p(self.hDev))
+            sys.stdout.write("[ZKSensor] Closed device handle.\n")
+            sys.stdout.flush()
+            self.hDev = None
+
+    def raw_to_bmp_b64(self, raw_bytes):
+        palette = b"".join(bytes([i, i, i, 0]) for i in range(256))
+        pixel_offset = 14 + 40 + len(palette)
+        file_size = pixel_offset + len(raw_bytes)
+        file_header = struct.pack("<2sIHHI", b"BM", file_size, 0, 0, pixel_offset)
+        dib_header = struct.pack("<IIihhIIIIII", 40, self.width, -self.height, 1, 8, 0, len(raw_bytes), 2835, 2835, 256, 256)
+        bmp = file_header + dib_header + palette + raw_bytes
+        return base64.b64encode(bmp).decode("utf-8")
+
+    def start_capture(self):
+        with self.lock:
+            self.enroll_index = 0
+            self.has_new_data = False
+            self.latest_image_b64 = ""
+            self.latest_template_b64 = ""
+            if not self.capturing:
+                if self.open_dev_if_needed():
+                    self.capturing = True
+                    self.capture_thread = threading.Thread(target=self._capture_loop, daemon=True)
+                    self.capture_thread.start()
+                    sys.stdout.write("[ZKSensor] Fingerprint capture loop started.\n")
+                    sys.stdout.flush()
+
+    def stop_capture(self):
+        with self.lock:
+            self.capturing = False
+            self.close_dev_if_needed()
+            sys.stdout.write("[ZKSensor] Fingerprint capture loop stopped.\n")
+            sys.stdout.flush()
+
+    def _capture_loop(self):
+        if not self.hDev:
+            return
+        
+        img_buf = (ctypes.c_ubyte * self.img_buf_size)()
+        tmpl_buf = (ctypes.c_ubyte * 2048)()
+        
+        while self.capturing:
+            tmpl_len = ctypes.c_uint(2048)
+            ret = libzkfp.ZKFPM_AcquireFingerprint(
+                ctypes.c_void_p(self.hDev),
+                img_buf,
+                ctypes.c_uint(self.img_buf_size),
+                tmpl_buf,
+                ctypes.byref(tmpl_len)
+            )
+            if ret == 0:  # ZKFP_ERR_OK
+                raw_bytes = bytes(img_buf)
+                tmpl_bytes = bytes(tmpl_buf[:tmpl_len.value])
+                
+                with self.lock:
+                    self.enroll_index += 1
+                    self.latest_image_b64 = self.raw_to_bmp_b64(raw_bytes)
+                    self.latest_template_b64 = base64.b64encode(tmpl_bytes).decode("utf-8")
+                    self.latest_template_len = tmpl_len.value
+                    self.has_new_data = True
+                sys.stdout.write(f"[ZKSensor] Captured touch #{self.enroll_index}! Template size: {tmpl_len.value} bytes\n")
+                sys.stdout.flush()
+                time.sleep(0.8)
+            else:
+                time.sleep(0.05)
+
+
+sensor_mgr = ZKSensorManager()
+
+
+class ThreadedHTTPServer(ThreadingMixIn, HTTPServer):
+    """Multi-threaded HTTP/HTTPS Server"""
+    daemon_threads = True
+
+
+class ISSOnlineHTTPHandler(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        sys.stdout.write(f"[HTTP Request] {self.address_string()} - {format % args}\n")
+        sys.stdout.flush()
+
+    def send_json_response(self, data_dict):
+        body = json.dumps(data_dict, indent=2).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Headers", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_OPTIONS(self):
+        self.send_response(200)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Headers", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.end_headers()
+
+    def do_GET(self):
+        self.handle_request()
+
+    def do_POST(self):
+        self.handle_request()
+
+    def handle_request(self):
+        parsed = urlparse(self.path)
+        path = parsed.path.rstrip('/')
+        path_lower = path.lower()
+
+        if path_lower in ["/issonline/begincapture", "/zkbioonline/fingerprint/begincapture"]:
+            sensor_mgr.start_capture()
+            self.send_json_response({"ret": 0, "data": "", "error": ""})
+
+        elif path_lower in ["/issonline/cancelcapture", "/zkbioonline/fingerprint/cancelcapture"]:
+            sensor_mgr.stop_capture()
+            self.send_json_response({"ret": 0, "data": "", "error": ""})
+
+        elif path_lower in ["/issonline/getimage", "/zkbioonline/fingerprint/getimage"]:
+            with sensor_mgr.lock:
+                if sensor_mgr.has_new_data:
+                    res = {
+                        "ret": 0,
+                        "error": "",
+                        "data": {
+                            "biotype": 8,
+                            "enroll_index": sensor_mgr.enroll_index,
+                            "quality": sensor_mgr.latest_quality,
+                            "width": sensor_mgr.width,
+                            "height": sensor_mgr.height,
+                            "jpg_base64": sensor_mgr.latest_image_b64,
+                            "raw_base64": sensor_mgr.latest_image_b64,
+                            "image": sensor_mgr.latest_image_b64
+                        }
+                    }
+                    sensor_mgr.has_new_data = False
+                else:
+                    res = {"ret": -2001, "data": "", "error": "no image captured"}
+            self.send_json_response(res)
+
+        elif path_lower in ["/issonline/gettemplate", "/zkbioonline/fingerprint/gettemplate"]:
+            with sensor_mgr.lock:
+                if sensor_mgr.latest_template_b64:
+                    res = {
+                        "ret": 0,
+                        "error": "",
+                        "data": {
+                            "biotype": 8,
+                            "engversion": "10.0",
+                            "enroll_index": sensor_mgr.enroll_index,
+                            "template": sensor_mgr.latest_template_b64,
+                            "length": sensor_mgr.latest_template_len
+                        }
+                    }
+                else:
+                    res = {"ret": -2001, "data": "", "error": "no template captured"}
+            self.send_json_response(res)
+
+        elif path_lower in ["/issonline/info", "/issonline/getdevice", "/zkbioonline/info"]:
+            res = {
+                "ret": 0,
+                "error": "",
+                "data": {
+                    "sn": "4251222860009",
+                    "vendor": "ZKTeco",
+                    "device": "SLK20R",
+                    "width": sensor_mgr.width,
+                    "height": sensor_mgr.height
+                }
+            }
+            self.send_json_response(res)
+
+        elif path_lower in ["", "/", "/checkpage.html"]:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            html = """<!doctype html>
+<html><head><title>ZKTeco Driver Detection</title></head>
+<body style="font-family:sans-serif; text-align:center; padding:50px;">
+<h1 style="color:#2e7d32;">Driver Detection Success!</h1>
+<p>ZKTeco ISSOnline Native Linux Biometric Service is active.</p>
+</body></html>"""
+            self.wfile.write(html.encode("utf-8"))
+
+        else:
+            self.send_json_response({"ret": -2000, "data": "", "error": "the api is not support"})
+
+
+def run_server(port, is_ssl=False):
+    try:
+        server = ThreadedHTTPServer(("0.0.0.0", port), ISSOnlineHTTPHandler)
+        if is_ssl and os.path.exists(SSL_CERT_PATH):
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(certfile=SSL_CERT_PATH)
+            server.socket = ctx.wrap_socket(server.socket, server_side=True)
+            proto = "https"
+        else:
+            proto = "http"
+        sys.stdout.write(f"[ZKServer] Listening on {proto}://0.0.0.0:{port}\n")
+        sys.stdout.flush()
+        server.serve_forever()
+    except Exception as e:
+        sys.stderr.write(f"[ZKServer] Could not bind to port {port} (ssl={is_ssl}): {e}\n")
+
+
+def main():
+    port_configs = [
+        (22001, False), # HTTP
+        (22003, True),  # HTTPS
+        (24008, False), # HTTP
+        (24308, True),  # HTTPS
+        (8088,  False), # HTTP
+        (8443,  True),  # HTTPS
+    ]
+    threads = []
+    for port, is_ssl in port_configs:
+        t = threading.Thread(target=run_server, args=(port, is_ssl), daemon=True)
+        t.start()
+        threads.append(t)
+
+    sys.stdout.write("[ZKServer] ZKTeco ISSOnline Native Multi-Port Service started.\n")
+    sys.stdout.flush()
+
+    try:
+        while True:
+            time.sleep(1)
+    except KeyboardInterrupt:
+        sys.stdout.write("[ZKServer] Shutting down...\n")
+        sensor_mgr.close_dev_if_needed()
+        libzkfp.ZKFPM_Terminate()
+
+
+if __name__ == "__main__":
+    main()
